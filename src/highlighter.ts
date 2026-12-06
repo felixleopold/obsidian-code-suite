@@ -176,10 +176,22 @@ export const EXT_TO_LANG: Record<string, string> = {
   ".makefile": "makefile",
 };
 
+type TokenLines = { content: string; color?: string; fontStyle?: number }[][];
+
 export class Highlighter {
   private core: HighlighterCore | null = null;
   private loadedLanguages: Set<string> = new Set();
   private loadedThemes: Set<string> = new Set();
+  // Also observed by editor decorations when a theme is reloaded under the same name.
+  revision = 0;
+  private tokenCache = new Map<string, TokenLines>();
+  private cachedLength = 0;
+
+  private invalidateTokens(): void {
+    this.revision++;
+    this.tokenCache.clear();
+    this.cachedLength = 0;
+  }
 
   async init(): Promise<void> {
     this.core = await createHighlighterCore({
@@ -187,6 +199,7 @@ export class Highlighter {
       langs: ALL_LANGS,
       engine: createJavaScriptRegexEngine(),
     });
+    this.invalidateTokens();
     for (const lang of this.core.getLoadedLanguages()) {
       this.loadedLanguages.add(lang);
     }
@@ -198,6 +211,9 @@ export class Highlighter {
   dispose(): void {
     this.core?.dispose();
     this.core = null;
+    this.loadedLanguages.clear();
+    this.loadedThemes.clear();
+    this.invalidateTokens();
   }
 
   /** Load a custom VS Code / TextMate theme JSON into the highlighter */
@@ -207,7 +223,8 @@ export class Highlighter {
       const themeData = JSON.parse(customTheme.json) as { name?: string } & Record<string, unknown>;
       // Ensure the theme has a name
       if (!themeData.name) themeData.name = customTheme.name;
-      void this.core.loadTheme(themeData);
+      this.core.loadThemeSync(themeData);
+      this.invalidateTokens();
       const id = themeData.name.toLowerCase().replace(/[^a-z0-9-]/g, "-");
       this.loadedThemes.add(id);
       return id;
@@ -254,12 +271,33 @@ export class Highlighter {
   }
 
   /** Tokenize code for editor use — returns array of lines, each with tokens */
-  tokenize(code: string, lang: string, theme: string): { content: string; color?: string; fontStyle?: number }[][] | null {
+  tokenize(code: string, lang: string, theme: string): TokenLines | null {
     if (!this.core) return null;
     try {
       const resolved = this.resolveHighlightLanguage(lang);
       const resolvedTheme = this.loadedThemes.has(theme) ? theme : "gruvbox-dark-hard";
-      return this.core.codeToTokensBase(code, { lang: resolved, theme: resolvedTheme });
+      // Exact inputs, including all lines for TextMate grammar state. Bound
+      // both tiny inline entries and large, frequently edited fenced blocks.
+      const budget = 256_000;
+      if (code.length > budget) return this.core.codeToTokensBase(code, { lang: resolved, theme: resolvedTheme });
+      const key = JSON.stringify([resolvedTheme, resolved, code]);
+      const hit = this.tokenCache.get(key);
+      if (hit) {
+        this.tokenCache.delete(key);
+        this.tokenCache.set(key, hit);
+        return hit;
+      }
+      const tokens = this.core.codeToTokensBase(code, { lang: resolved, theme: resolvedTheme });
+      if (key.length <= budget) {
+        this.tokenCache.set(key, tokens);
+        this.cachedLength += key.length;
+        for (const oldest of this.tokenCache.keys()) {
+          if (this.tokenCache.size <= 256 && this.cachedLength <= budget) break;
+          this.tokenCache.delete(oldest);
+          this.cachedLength -= oldest.length;
+        }
+      }
+      return tokens;
     } catch {
       return null;
     }

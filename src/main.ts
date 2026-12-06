@@ -22,8 +22,8 @@ import {
 } from "obsidian";
 import { ViewPlugin, Decoration, EditorView } from "@codemirror/view";
 import type { DecorationSet, ViewUpdate } from "@codemirror/view";
-import { RangeSetBuilder, StateField, StateEffect, Prec, MapMode, Text } from "@codemirror/state";
-import type { Extension, EditorState, Range } from "@codemirror/state";
+import { RangeSetBuilder, StateField, StateEffect, Prec, MapMode } from "@codemirror/state";
+import type { Extension, EditorState } from "@codemirror/state";
 import { Highlighter, EXT_TO_LANG } from "./highlighter";
 import {
   parseBlockOptions,
@@ -34,6 +34,7 @@ import {
   fencedBlockInfos,
   type BlockOptions,
 } from "./block-options";
+import { fencedHighlightExtension, widgetReplacements, scanFencedBlocks, stripFenceIndent } from "./editor-fences";
 import { CodeBlockWidget } from "./code-block-widget";
 import { ReadingCodeBlock } from "./reading-code-block";
 import { processInlineCode, buildInlineCodeEditorExtension } from "./inline-code";
@@ -189,20 +190,6 @@ function blockHasSkipMarker(code: string): boolean {
 const PASSTHROUGH_LANGS = new Set(["mermaid", "dataview", "dataviewjs", "query"]);
 
 /**
- * Strip an opening fence's indentation from one of its content lines. Mirrors
- * CommonMark, which removes up to the fence's indent from each line: an exact
- * prefix match is removed whole; otherwise leading whitespace is consumed up
- * to the indent's length (tolerating tab/space mixes).
- */
-function stripFenceIndent(line: string, indent: string): string {
-  if (!indent) return line;
-  if (line.startsWith(indent)) return line.slice(indent.length);
-  let i = 0;
-  while (i < indent.length && i < line.length && (line[i] === " " || line[i] === "\t")) i++;
-  return line.slice(i);
-}
-
-/**
  * Narrow an untyped value (e.g. Obsidian's `any`-valued `FrontMatterCache`) to
  * a `Record<string, unknown>`. Taking `unknown` keeps the internal assertion a
  * genuine narrowing in every type environment, so it never trips
@@ -267,24 +254,6 @@ interface RunAllEntry {
   name?: string;
 }
 
-/** A fenced code block located in an editor document, with absolute positions. */
-interface FencedBlock {
-  /** Raw language token from the opening fence info string (may be ""). */
-  lang: string;
-  /** Full opening fence info string (everything after the backticks, trimmed). */
-  info: string;
-  /** Leading whitespace before the opening fence (list-nested blocks). */
-  indent: string;
-  /** Doc position of the start of the opening fence line. */
-  openFrom: number;
-  /** Doc position of the end of the closing fence line. */
-  closeTo: number;
-  /** Inner (non-fence) lines with their absolute start positions. */
-  innerLines: { text: string; from: number }[];
-  /** Inner lines joined with newlines. */
-  code: string;
-}
-
 /**
  * One entry in the live cross-language variable namespace. Tracks not just the
  * current value but *which block* last wrote it and the value it had before, so
@@ -326,55 +295,6 @@ const CODESUITE_FM_KEYS = ["code_vars", "template_context"] as const;
 interface FmPanelGroup {
   title: string;
   rows: { key: string; val: string }[];
-}
-
-/**
- * Walk an editor document and return every closed fenced code block with
- * absolute positions covering the fence lines. Shared by the Shiki token-color
- * extension and the Live Preview block-widget extension so both agree on block
- * boundaries. Unclosed blocks are skipped so they stay editable.
- */
-function scanFencedBlocks(doc: Text): FencedBlock[] {
-  const blocks: FencedBlock[] = [];
-  let inBlock = false;
-  let fence = "";
-  let lang = "";
-  let info = "";
-  let indent = "";
-  let openFrom = 0;
-  let innerLines: { text: string; from: number }[] = [];
-  for (let i = 1; i <= doc.lines; i++) {
-    const line = doc.line(i);
-    const trimmed = line.text.trimStart();
-    const marker = trimmed.match(/^(`{3,}|~{3,})(.*)$/);
-    if (!inBlock && marker && !(marker[1][0] === "`" && marker[2].includes("`"))) {
-      inBlock = true;
-      fence = marker[1];
-      info = marker[2].trim();
-      lang = fenceLanguage(info);
-      indent = line.text.slice(0, line.text.length - trimmed.length);
-      openFrom = line.from;
-      innerLines = [];
-    } else if (inBlock && marker && marker[1][0] === fence[0] && marker[1].length >= fence.length && !marker[2].trim()) {
-      blocks.push({
-        lang,
-        info,
-        indent,
-        openFrom,
-        closeTo: line.to,
-        innerLines: [...innerLines],
-        code: innerLines.map((l) => l.text).join("\n"),
-      });
-      inBlock = false;
-      lang = "";
-      info = "";
-      indent = "";
-      innerLines = [];
-    } else if (inBlock) {
-      innerLines.push({ text: line.text, from: line.from });
-    }
-  }
-  return blocks;
 }
 
 /**
@@ -1010,7 +930,7 @@ export default class CodePlugin extends Plugin {
     for (const ct of this.settings.customThemes) {
       this.highlighter.loadCustomTheme(ct);
     }
-    // Trigger editor ViewPlugins to re-tokenize (lastTheme check in update())
+    // Let open editors pick up the initialized replacement highlighter.
     this.app.workspace.updateOptions();
     // Cached Live Preview wrappers were highlighted with the old theme — drop
     // them, force block-widget rebuilds, and re-render open reading views.
@@ -1181,88 +1101,9 @@ export default class CodePlugin extends Plugin {
   // ─── Editor Shiki Extension ─────────────────────────────────
 
   private buildShikiEditorExtension() {
-    const resolveLanguage = (raw: string) => this.highlighter.resolveLanguage(raw);
-    const tokenize = (code: string, lang: string, theme: string) =>
-      this.highlighter.tokenize(code, lang, theme);
-    const getTheme = () => this.settings.theme;
-    const getLineNumbers = () => this.settings.showLineNumbers;
-
-    return ViewPlugin.fromClass(
-      class {
-        decorations: DecorationSet;
-        private lastTheme: string;
-
-        constructor(view: EditorView) {
-          this.lastTheme = getTheme();
-          this.decorations = this.buildDecorations(view);
-        }
-
-        update(update: ViewUpdate) {
-          const currentTheme = getTheme();
-          if (update.docChanged || update.viewportChanged || currentTheme !== this.lastTheme || update.transactions.some((tr) => tr.effects.some((e) => e.is(lpRebuildEffect)))) {
-            this.lastTheme = currentTheme;
-            this.decorations = this.buildDecorations(update.view);
-          }
-        }
-
-        buildDecorations(view: EditorView): DecorationSet {
-          const decorations: Range<Decoration>[] = [];
-          const doc = view.state.doc;
-
-          // Tokenize every closed fenced block that carries a language. Blocks
-          // hidden behind a Live Preview widget are simply painted underneath —
-          // the replace decoration covers them, so the wasted marks are harmless.
-          for (const block of scanFencedBlocks(doc)) {
-            if (block.innerLines.length === 0) continue;
-            const options = parseBlockOptions(block.info);
-            for (let lineIdx = 0; lineIdx < block.innerLines.length; lineIdx++) {
-              const lineClass = lineHighlightClass(options, lineIdx + 1, stripFenceIndent(block.innerLines[lineIdx].text, block.indent), block.lang);
-              decorations.push(Decoration.line({
-                attributes: {
-                  "data-ocode-line-number": String(lineIdx + 1),
-                  class: [lineClass, (options.showLineNumbers ?? getLineNumbers()) ? "ocode-numbered-line" : ""].filter(Boolean).join(" "),
-                },
-              }).range(block.innerLines[lineIdx].from));
-            }
-            if (!block.lang) continue;
-            const lang = resolveLanguage(block.lang);
-            const code = block.code;
-
-            const tokens = tokenize(code, lang, getTheme());
-            if (!tokens) continue;
-
-            for (let lineIdx = 0; lineIdx < block.innerLines.length; lineIdx++) {
-              const codeLine = block.innerLines[lineIdx];
-
-              const lineTokens = tokens[lineIdx] ?? [];
-              let offset = codeLine.from;
-
-              for (const token of lineTokens) {
-                const tokenFrom = offset;
-                const tokenTo = offset + token.content.length;
-
-                if (token.color && tokenFrom < tokenTo && tokenTo <= codeLine.from + codeLine.text.length) {
-                  let style = `color: ${token.color} !important`;
-                  if (token.fontStyle) {
-                    if (token.fontStyle & 1) style += "; font-style: italic";
-                    if (token.fontStyle & 2) style += "; font-weight: bold";
-                    if (token.fontStyle & 4) style += "; text-decoration: underline";
-                  }
-                  decorations.push(
-                    Decoration.mark({ attributes: { style } }).range(tokenFrom, tokenTo)
-                  );
-                }
-
-                offset = tokenTo;
-              }
-            }
-          }
-
-          return Decoration.set(decorations, true);
-        }
-      },
-      { decorations: (v) => v.decorations }
-    );
+    return fencedHighlightExtension(() => ({
+      highlighter: this.highlighter, theme: this.settings.theme, lineNumbers: this.settings.showLineNumbers,
+    }));
   }
 
   // ─── Live Preview block widgets ──────────────────────────────
@@ -1521,7 +1362,10 @@ export default class CodePlugin extends Plugin {
         }
         return value;
       },
-      provide: (f) => EditorView.decorations.from(f, (value) => value.decorations),
+      provide: (f) => [
+        EditorView.decorations.from(f, (value) => value.decorations),
+        widgetReplacements.from(f, (value) => value.decorations),
+      ],
     });
     const lifecycle = ViewPlugin.define((view) => {
       let cache = view.state.field(field).cache;
