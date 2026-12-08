@@ -23,8 +23,9 @@ test("Python prefers the note interpreter, then its enabled .venv, then the glob
   try {
     const note = { path: "Projects/Example/Analysis.md", interpreter: undefined };
     const settings = { pythonPath: "global-python", useNoteVenv: true };
-    const venvBin = join(vault, "Projects", "Example", ".venv", "bin");
-    const venvPython = join(venvBin, "python");
+    const windows = os.platform() === "win32";
+    const venvBin = join(vault, "Projects", "Example", ".venv", windows ? "Scripts" : "bin");
+    const venvPython = join(venvBin, windows ? "python.exe" : "python");
 
     assert.equal(resolvePythonInterpreter(settings, vault, note), "global-python");
     mkdirSync(venvBin, { recursive: true });
