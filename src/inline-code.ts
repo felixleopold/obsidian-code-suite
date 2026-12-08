@@ -1,7 +1,7 @@
 import { Decoration, ViewPlugin } from "@codemirror/view";
 import { scanMarkdownCode } from "./markdown-code-context";
 import type { DecorationSet, EditorView, ViewUpdate } from "@codemirror/view";
-import type { Range } from "@codemirror/state";
+import type { Range, Text } from "@codemirror/state";
 
 export interface InlineCodeToken {
   content: string;
@@ -10,6 +10,7 @@ export interface InlineCodeToken {
 }
 
 export interface InlineCodeHighlighter {
+  readonly revision?: number;
   resolveLanguage(raw: string): string;
   tokenize(code: string, lang: string, theme: string): InlineCodeToken[][] | null;
 }
@@ -102,18 +103,56 @@ export function processInlineCode(root: HTMLElement, options: InlineCodeOptions)
   }
 }
 
+function isEscaped(line: string, position: number): boolean {
+  let slashes = 0;
+  for (let index = position - 1; index >= 0 && line[index] === "\\"; index--) slashes++;
+  return slashes % 2 === 1;
+}
+
+function appendLineSpans(spans: InlineCodeSpan[], line: string, lineFrom: number): void {
+  let cursor = 0;
+  while (cursor < line.length) {
+    const opening = line.indexOf("`", cursor);
+    if (opening === -1) break;
+    if (isEscaped(line, opening)) {
+      cursor = opening + 1;
+      continue;
+    }
+    let markerLength = 1;
+    while (line[opening + markerLength] === "`") markerLength++;
+
+    let closing = opening + markerLength;
+    while ((closing = line.indexOf("`", closing)) !== -1) {
+      let closingLength = 1;
+      while (line[closing + closingLength] === "`") closingLength++;
+      // Backslashes inside the span are literal and cannot escape this.
+      if (closingLength === markerLength) break;
+      closing += closingLength;
+    }
+    if (closing === -1) {
+      cursor = opening + markerLength;
+      continue;
+    }
+
+    const from = lineFrom + opening + markerLength;
+    const to = lineFrom + closing;
+    spans.push({
+      from,
+      to,
+      markerFrom: lineFrom + opening,
+      markerTo: lineFrom + closing + markerLength,
+      text: line.slice(opening + markerLength, closing),
+    });
+    cursor = closing + markerLength;
+  }
+}
+
 /** Find single-line Markdown code spans outside fenced code blocks. */
 export function scanInlineCodeSpans(source: string): InlineCodeSpan[] {
   const spans: InlineCodeSpan[] = [];
   const { codeLines } = scanMarkdownCode(source);
   let lineNumber = 0;
   let lineFrom = 0;
-
-  const isEscaped = (line: string, position: number) => {
-    let slashes = 0;
-    for (let index = position - 1; index >= 0 && line[index] === "\\"; index--) slashes++;
-    return slashes % 2 === 1;
-  };
 
   while (lineFrom <= source.length) {
     const newline = source.indexOf("\n", lineFrom);
@@ -122,45 +161,38 @@ export function scanInlineCodeSpans(source: string): InlineCodeSpan[] {
     lineNumber++;
 
     if (!codeLines.has(lineNumber)) {
-      let cursor = 0;
-      while (cursor < line.length) {
-        const opening = line.indexOf("`", cursor);
-        if (opening === -1) break;
-        if (isEscaped(line, opening)) {
-          cursor = opening + 1;
-          continue;
-        }
-        let markerLength = 1;
-        while (line[opening + markerLength] === "`") markerLength++;
-
-        let closing = opening + markerLength;
-        while ((closing = line.indexOf("`", closing)) !== -1) {
-          let closingLength = 1;
-          while (line[closing + closingLength] === "`") closingLength++;
-          // Backslashes inside the span are literal and cannot escape this.
-          if (closingLength === markerLength) break;
-          closing += closingLength;
-        }
-        if (closing === -1) {
-          cursor = opening + markerLength;
-          continue;
-        }
-
-        const from = lineFrom + opening + markerLength;
-        const to = lineFrom + closing;
-        spans.push({
-          from,
-          to,
-          markerFrom: lineFrom + opening,
-          markerTo: lineFrom + closing + markerLength,
-          text: source.slice(from, to),
-        });
-        cursor = closing + markerLength;
-      }
+      appendLineSpans(spans, line, lineFrom);
     }
 
     if (newline === -1) break;
     lineFrom = newline + 1;
+  }
+  return spans;
+}
+
+// Inline spans cannot cross lines. Parse the Markdown container context only
+// if a visible line could actually contain a span; share it across scrolls.
+const codeLineCache = new WeakMap<Text, Set<number>>();
+function visibleInlineSpans(view: EditorView): InlineCodeSpan[] {
+  const doc = view.state.doc;
+  let codeLines = codeLineCache.get(doc);
+  let lastLine = 0;
+  const spans: InlineCodeSpan[] = [];
+  for (const { from, to } of view.visibleRanges) {
+    const end = doc.lineAt(to).number;
+    for (let n = Math.max(lastLine + 1, doc.lineAt(from).number); n <= end; n++) {
+      const line = doc.line(n);
+      if (!line.text.includes("`")) continue;
+      const before = spans.length;
+      appendLineSpans(spans, line.text, line.from);
+      if (spans.length === before) continue;
+      if (!codeLines) {
+        codeLines = scanMarkdownCode(doc.toString()).codeLines;
+        codeLineCache.set(doc, codeLines);
+      }
+      if (codeLines.has(n)) spans.length = before;
+    }
+    lastLine = end;
   }
   return spans;
 }
@@ -182,29 +214,33 @@ export function buildInlineCodeEditorExtension(getOptions: () => InlineCodeOptio
     class {
       decorations: DecorationSet;
       private lastSignature: string;
+      private highlighter: InlineCodeHighlighter;
 
       constructor(view: EditorView) {
-        this.lastSignature = this.signature();
-        this.decorations = this.buildDecorations(view);
+        const options = getOptions();
+        this.highlighter = options.highlighter;
+        this.lastSignature = this.signature(options);
+        this.decorations = this.buildDecorations(view, options);
       }
 
       update(update: ViewUpdate): void {
-        const signature = this.signature();
-        if (update.docChanged || update.viewportChanged || signature !== this.lastSignature) {
+        const options = getOptions();
+        const signature = this.signature(options);
+        if (update.docChanged || update.viewportChanged || signature !== this.lastSignature || options.highlighter !== this.highlighter) {
+          this.highlighter = options.highlighter;
           this.lastSignature = signature;
-          this.decorations = this.buildDecorations(update.view);
+          this.decorations = this.buildDecorations(update.view, options);
         }
       }
 
-      private signature(): string {
-        const options = getOptions();
-        return `${options.theme}|${options.styleInlineCode}|${options.highlightInlineCode}`;
+      private signature(options: InlineCodeOptions): string {
+        return `${options.highlighter.revision}|${options.theme}|${options.styleInlineCode}|${options.highlightInlineCode}`;
       }
 
-      private buildDecorations(view: EditorView): DecorationSet {
-        const options = getOptions();
+      private buildDecorations(view: EditorView, options: InlineCodeOptions): DecorationSet {
         const decorations: Range<Decoration>[] = [];
-        for (const span of scanInlineCodeSpans(view.state.doc.toString())) {
+        if (!options.styleInlineCode && !options.highlightInlineCode) return Decoration.none;
+        for (const span of visibleInlineSpans(view)) {
           if (options.styleInlineCode && span.markerFrom < span.markerTo) {
             const [from, to] = inlineCodeStyleRange(span);
             decorations.push(
