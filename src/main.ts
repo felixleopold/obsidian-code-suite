@@ -520,6 +520,8 @@ export default class CodePlugin extends Plugin {
   private _autoThemeTimer: number | null = null;
   /** Debounce timer for mounted Reading view block updates. */
   private _readingSyncTimer: number | null = null;
+  private lpRebuildQueue = new Set<EditorView>();
+  private lpRebuildTimer: number | null = null;
   /** Documents whose CodeSuite font-size override must be cleared on unload. */
   private _codeFontDocuments = new Set<Document>();
   /** Documents whose CodeSuite theme vars/body classes must be cleared on unload. */
@@ -726,7 +728,7 @@ export default class CodePlugin extends Plugin {
     this.registerEvent(
       this.app.workspace.on("layout-change", () => {
         this.applyCodeFontSize();
-        this.forceLpRebuild();
+        this.queueLpRebuild(this.app.workspace.getActiveViewOfType(MarkdownView));
         this.scheduleFrontmatterPanelSync();
       })
     );
@@ -746,8 +748,8 @@ export default class CodePlugin extends Plugin {
       })
     );
     this.registerEvent(
-      this.app.workspace.on("active-leaf-change", () => {
-        this.forceLpRebuild();
+      this.app.workspace.on("active-leaf-change", (leaf) => {
+        if (leaf?.view instanceof MarkdownView) this.queueLpRebuild(leaf.view);
         this.scheduleFrontmatterPanelSync();
       })
     );
@@ -759,8 +761,10 @@ export default class CodePlugin extends Plugin {
     // is cheap for non-template notes — build() just re-keys and returns cached
     // wrappers; only a changed template block misses the cache and re-resolves.
     this.registerEvent(
-      this.app.metadataCache.on("changed", () => {
-        this.forceLpRebuild();
+      this.app.metadataCache.on("changed", (file) => {
+        for (const leaf of this.app.workspace.getLeavesOfType("markdown")) {
+          if (leaf.view instanceof MarkdownView && leaf.view.file === file) this.queueLpRebuild(leaf.view);
+        }
         this.queueReadingBlockSync();
         this.scheduleFrontmatterPanelSync();
       })
@@ -934,6 +938,9 @@ export default class CodePlugin extends Plugin {
       window.clearTimeout(this._readingSyncTimer);
       this._readingSyncTimer = null;
     }
+    if (this.lpRebuildTimer !== null) window.clearTimeout(this.lpRebuildTimer);
+    this.lpRebuildTimer = null;
+    this.lpRebuildQueue.clear();
     for (const block of this.readingBlocks) block.unload();
     this.readingBlocks.clear();
     if (this.readingLayoutFrame !== null) window.cancelAnimationFrame(this.readingLayoutFrame);
@@ -1029,6 +1036,28 @@ export default class CodePlugin extends Plugin {
       const cm = (view.editor as unknown as { cm?: EditorView }).cm;
       if (cm) cm.dispatch({ effects: lpRebuildEffect.of(null) });
     });
+  }
+
+  /**
+   * Rebuild one editor's block widgets once the current update has finished.
+   * Workspace and metadata events can fire while an editor transaction is in
+   * progress (e.g. while Obsidian swaps a note into a tab); dispatching there
+   * would throw and abort the note load. Rebuilding only the affected editor
+   * keeps a note switch from re-scanning every open tab.
+   */
+  private queueLpRebuild(view: MarkdownView | null): void {
+    const cm = view ? (view.editor as unknown as { cm?: EditorView }).cm : undefined;
+    if (!cm) return;
+    this.lpRebuildQueue.add(cm);
+    if (this.lpRebuildTimer !== null) return;
+    this.lpRebuildTimer = window.setTimeout(() => {
+      this.lpRebuildTimer = null;
+      const editors = Array.from(this.lpRebuildQueue);
+      this.lpRebuildQueue.clear();
+      for (const editor of editors) {
+        if (editor.dom.isConnected) editor.dispatch({ effects: lpRebuildEffect.of(null) });
+      }
+    }, 0);
   }
 
   /**
@@ -1477,6 +1506,20 @@ export default class CodePlugin extends Plugin {
       return builder.finish();
     };
 
+    // A state field that throws aborts the whole transaction, so one bad block
+    // would stop Obsidian from loading a note into the tab. Keep the previous
+    // decorations instead and log the error.
+    const safeBuild = (
+      state: EditorState, cache: LivePreviewCache, positions: Map<number, number>, fallback: DecorationSet,
+    ): DecorationSet => {
+      try {
+        return build(state, cache, positions);
+      } catch (err) {
+        console.error("CodeSuite: Live Preview block rendering failed", err);
+        return fallback;
+      }
+    };
+
     // Highest precedence so our block-replace widgets win over Obsidian's own
     // Live Preview code-block rendering. Without this, the two compete over the
     // same fence lines and Obsidian's native render (language flag, no chrome)
@@ -1489,7 +1532,7 @@ export default class CodePlugin extends Plugin {
       create: (state) => {
         const cache = createCache(state);
         const positions = new Map<number, number>();
-        return { decorations: build(state, cache, positions), cache, positions };
+        return { decorations: safeBuild(state, cache, positions, Decoration.none), cache, positions };
       },
       update(value, tr) {
         // Toggling Live Preview ↔ Source mode flips this field with no doc or
@@ -1517,7 +1560,7 @@ export default class CodePlugin extends Plugin {
               if (mapped !== null) positions.set(mapped, identity);
             }
           }
-          return { decorations: build(tr.state, cache, positions), cache, positions };
+          return { decorations: safeBuild(tr.state, cache, positions, value.decorations.map(tr.changes)), cache, positions };
         }
         return value;
       },
