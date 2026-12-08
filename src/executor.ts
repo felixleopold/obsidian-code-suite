@@ -165,7 +165,9 @@ export function resolvePythonInterpreter(
       return path.isAbsolute(note.interpreter) ? note.interpreter : path.join(folder, note.interpreter);
     }
     if (settings.useNoteVenv) {
-      const interpreter = path.join(folder, ".venv", "bin", "python");
+      const interpreter = getOs().platform() === "win32"
+        ? path.join(folder, ".venv", "Scripts", "python.exe")
+        : path.join(folder, ".venv", "bin", "python");
       if (getFs().existsSync(interpreter)) return interpreter;
     }
   }

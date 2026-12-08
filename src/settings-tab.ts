@@ -686,7 +686,7 @@ export class CodeSettingTab extends PluginSettingTab {
           },
           {
             name: "Use .venv in the note's folder",
-            desc: "Use .venv/bin/python when it exists beside the note and the note has no Python override.",
+            desc: "Use the .venv interpreter beside the note when it exists and the note has no Python override.",
             render: this.toggle("useNoteVenv"),
           },
           { name: "Node.js path", render: this.text("nodePath", "node") },
