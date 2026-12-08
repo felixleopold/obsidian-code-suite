@@ -684,6 +684,11 @@ export class CodeSettingTab extends PluginSettingTab {
             desc: "Python binary or virtualenv interpreter; a venv's tools are also available to other languages. Leave any interpreter path blank to find it on PATH.",
             render: this.text("pythonPath", "python3"),
           },
+          {
+            name: "Use .venv in the note's folder",
+            desc: "Use .venv/bin/python when it exists beside the note and the note has no Python override.",
+            render: this.toggle("useNoteVenv"),
+          },
           { name: "Node.js path", render: this.text("nodePath", "node") },
           {
             name: "Bash path",

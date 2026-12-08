@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import * as os from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { startExecution } from "../src/executor";
+import { resolvePythonInterpreter, startExecution } from "../src/executor";
 import { DEFAULT_SETTINGS } from "../src/settings";
 
 // Exclude the host's Homebrew paths to model a GUI session with no system Node.
@@ -16,6 +16,30 @@ Object.assign(globalThis, {
     setTimeout,
     clearTimeout,
   },
+});
+
+test("Python prefers the note interpreter, then its enabled .venv, then the global path", () => {
+  const vault = mkdtempSync(join(os.tmpdir(), "code-suite-vault-"));
+  try {
+    const note = { path: "Projects/Example/Analysis.md", interpreter: undefined };
+    const settings = { pythonPath: "global-python", useNoteVenv: true };
+    const venvBin = join(vault, "Projects", "Example", ".venv", "bin");
+    const venvPython = join(venvBin, "python");
+
+    assert.equal(resolvePythonInterpreter(settings, vault, note), "global-python");
+    mkdirSync(venvBin, { recursive: true });
+    writeFileSync(venvPython, "");
+    assert.equal(resolvePythonInterpreter(settings, vault, note), venvPython);
+    assert.equal(resolvePythonInterpreter(DEFAULT_SETTINGS, vault, note), "python3");
+    assert.equal(resolvePythonInterpreter({ ...settings, useNoteVenv: false }, vault, note), "global-python");
+
+    const relative = { ...note, interpreter: "../shared venv/bin/python" };
+    assert.equal(resolvePythonInterpreter(settings, vault, relative), join(vault, "Projects", "shared venv", "bin", "python"));
+    const absolute = join(vault, "custom-python");
+    assert.equal(resolvePythonInterpreter(settings, vault, { ...note, interpreter: absolute }), absolute);
+  } finally {
+    rmSync(vault, { recursive: true, force: true });
+  }
 });
 
 test("TypeScript finds npx and its Node interpreter beside the configured nodePath", {

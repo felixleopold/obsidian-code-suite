@@ -5368,9 +5368,17 @@ __ocode_emit_vars
           : "Running\u2026";
       },
     };
+    let pythonNote;
+    if (lang === "python" && sourcePath !== undefined) {
+      const file = this.app.vault.getAbstractFileByPath(sourcePath);
+      if (file instanceof TFile) {
+        const frontmatter = toRecord(this.app.metadataCache.getFileCache(file)?.frontmatter);
+        pythonNote = { path: file.path, interpreter: toRecord(frontmatter?.codesuite)?.python };
+      }
+    }
     const proc = lang === "matlab"
       ? this.matlabSessions.run(sourcePath!, code, this.settings, executionCallbacks, vaultPath)
-      : startExecution(execCode, lang, this.settings, executionCallbacks, vaultPath);
+      : startExecution(execCode, lang, this.settings, executionCallbacks, vaultPath, pythonNote);
     this.runningProcs.set(wrapper, proc);
     if (sourcePath !== undefined) this.runNotePaths.set(wrapper, sourcePath);
     // Progress cue (#25): highlight the block while its process is live.

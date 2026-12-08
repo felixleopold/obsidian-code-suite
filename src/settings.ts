@@ -179,6 +179,7 @@ export interface CodePluginSettings {
   executionCwdCustom: string;
   /** Custom Python path or virtualenv path (e.g. /path/to/venv/bin/python) */
   pythonPath: string;
+  useNoteVenv: boolean;
   /** Python interpreter with a MATLAB-compatible Engine package installed. */
   matlabPythonPath: string;
   /** Close an idle per-note MATLAB Engine after this many milliseconds. */
@@ -337,6 +338,7 @@ export const DEFAULT_SETTINGS: CodePluginSettings = {
   executionCwd: "vault",
   executionCwdCustom: "",
   pythonPath: "",
+  useNoteVenv: false,
   matlabPythonPath: "",
   matlabSessionIdleTimeout: 10 * 60_000,
   nodePath: "",

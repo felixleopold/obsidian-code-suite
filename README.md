@@ -127,6 +127,21 @@ dialog so the block stays the same size. You can assign a shortcut under
 
 </details>
 
+### Python interpreter per note
+
+Set `codesuite.python` in the note's YAML frontmatter to choose its interpreter.
+
+```yaml
+---
+codesuite:
+  python: .venv/bin/python
+---
+```
+
+Use an absolute filesystem path or a path relative to the note's folder. An explicit path takes precedence. If it cannot be launched, CodeSuite reports the path and error in the block's output.
+
+Without an override, enable **Use .venv in the note's folder** under **Settings → Languages** to use an existing `.venv/bin/python` beside the note. This setting is off by default. CodeSuite otherwise uses the global **Python path**, then `python3` if that setting is empty.
+
 <a id="notebook-mode"></a>
 
 ## 🔗 Notebook mode: shared variables & Run All

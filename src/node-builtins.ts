@@ -70,6 +70,7 @@ export interface NodeFS {
 
 export interface NodePath {
   join(...parts: string[]): string;
+  isAbsolute(p: string): boolean;
   dirname(p: string): string;
   basename(p: string, ext?: string): string;
   extname(p: string): string;
