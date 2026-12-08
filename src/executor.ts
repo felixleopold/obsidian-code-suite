@@ -148,6 +148,32 @@ function resolveExecutionCwd(
   }
 }
 
+interface PythonNote {
+  path: string;
+  interpreter: unknown;
+}
+
+export function resolvePythonInterpreter(
+  settings: Pick<CodePluginSettings, "pythonPath" | "useNoteVenv">,
+  vaultPath?: string,
+  note?: PythonNote,
+): string {
+  if (note && vaultPath) {
+    const path = getPath();
+    const folder = path.join(vaultPath, path.dirname(note.path));
+    if (typeof note.interpreter === "string" && note.interpreter.trim()) {
+      return path.isAbsolute(note.interpreter) ? note.interpreter : path.join(folder, note.interpreter);
+    }
+    if (settings.useNoteVenv) {
+      const interpreter = getOs().platform() === "win32"
+        ? path.join(folder, ".venv", "Scripts", "python.exe")
+        : path.join(folder, ".venv", "bin", "python");
+      if (getFs().existsSync(interpreter)) return interpreter;
+    }
+  }
+  return settings.pythonPath || RUNTIMES.python.cmd;
+}
+
 /**
  * Start code execution. Returns a RunningProcess handle.
  */
@@ -160,6 +186,7 @@ export function startExecution(
     onStderr?: (data: string) => void;
   },
   vaultPath?: string,
+  note?: PythonNote,
 ): RunningProcess {
   if (!Platform.isDesktop) {
     const result: ExecutionResult = {
@@ -234,8 +261,8 @@ export function startExecution(
 
   // Determine command
   let cmd = runtime.cmd;
-  if (lang === "python" && settings.pythonPath) {
-    cmd = settings.pythonPath;
+  if (lang === "python") {
+    cmd = resolvePythonInterpreter(settings, vaultPath, note);
   } else if (lang === "javascript" && settings.nodePath) {
     cmd = settings.nodePath;
   } else if (lang === "bash" && settings.bashPath) {
@@ -270,10 +297,10 @@ export function startExecution(
     }
   }
 
-  // If pythonPath is a venv python, set VIRTUAL_ENV and prepend bin to PATH
-  // (applies to all languages so bash/shell blocks can call pip, etc.)
-  if (settings.pythonPath) {
-    const venvBin = path.dirname(settings.pythonPath);
+  // Activate the selected virtualenv for Python, or the global one for other languages.
+  const pythonPath = lang === "python" && cmd !== RUNTIMES.python.cmd ? cmd : settings.pythonPath;
+  if (pythonPath) {
+    const venvBin = path.dirname(pythonPath);
     const venvDir = path.dirname(venvBin);
     if (fs.existsSync(path.join(venvDir, "pyvenv.cfg"))) {
       env["VIRTUAL_ENV"] = venvDir;
@@ -346,14 +373,37 @@ export function startExecution(
 
   const promise = new Promise<ExecutionResult>((resolve) => {
     const launch = (command: string, commandArgs: string[]) => {
-      proc = spawn(command, commandArgs, {
-        cwd,
-        env,
-        shell: false,
-        // A separate process group lets Stop terminate launcher descendants too.
-        detached: os.platform() !== "win32",
-        stdio: ["pipe", "pipe", "pipe"],
-      });
+      const reportLaunchError = (err: unknown) => {
+        finished = true;
+        window.clearTimeout(timer);
+        try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch { /* cleanup is best-effort */ }
+        const detail = err instanceof Error ? err.message : String(err);
+        const hint = lang === "python" && path.isAbsolute(cmd)
+          ? "Check that this Python interpreter exists and is executable."
+          : `Make sure ${cmd} is installed and in your PATH.`;
+        const message = command === cmd
+          ? `Failed to run ${cmd}: ${detail}\n${hint}`
+          : `Failed to run the compiled program: ${detail}`;
+        callbacks?.onStderr?.(message);
+        resolve({
+          stdout: "",
+          stderr: message,
+          exitCode: 1, killed: false, cancelled: false, figures: [],
+        });
+      };
+      try {
+        proc = spawn(command, commandArgs, {
+          cwd,
+          env,
+          shell: false,
+          // A separate process group lets Stop terminate launcher descendants too.
+          detached: os.platform() !== "win32",
+          stdio: ["pipe", "pipe", "pipe"],
+        });
+      } catch (err) {
+        reportLaunchError(err);
+        return;
+      }
       // A program may exit before reading its input; ignore the resulting EPIPE.
       proc.stdin?.on("error", () => {});
 
@@ -420,20 +470,7 @@ export function startExecution(
         resolve({ stdout, stderr, exitCode, killed, cancelled, figures });
       });
 
-      proc.on("error", (err: Error) => {
-        finished = true;
-        window.clearTimeout(timer);
-        try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch { /* cleanup is best-effort */ }
-        const message = command === cmd
-          ? `Failed to run ${cmd}: ${err.message}\nMake sure ${cmd} is installed and in your PATH.`
-          : `Failed to run the compiled program: ${err.message}`;
-        callbacks?.onStderr?.(message);
-        resolve({
-          stdout: "",
-          stderr: message,
-          exitCode: 1, killed: false, cancelled: false, figures: [],
-        });
-      });
+      proc.on("error", reportLaunchError);
     };
 
     launch(cmd, args);
