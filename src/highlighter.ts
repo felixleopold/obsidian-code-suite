@@ -201,14 +201,14 @@ export class Highlighter {
   }
 
   /** Load a custom VS Code / TextMate theme JSON into the highlighter */
-  loadCustomTheme(customTheme: CustomTheme): string | null {
+  async loadCustomTheme(customTheme: CustomTheme): Promise<string | null> {
     if (!this.core) return null;
     try {
-      const themeData = JSON.parse(customTheme.json) as { name?: string } & Record<string, unknown>;
-      // Ensure the theme has a name
-      if (!themeData.name) themeData.name = customTheme.name;
-      void this.core.loadTheme(themeData);
-      const id = themeData.name.toLowerCase().replace(/[^a-z0-9-]/g, "-");
+      const parsed = parseJsonc(customTheme.json);
+      if (!isThemeObject(parsed)) return null;
+      const id = customThemeId(customTheme.name);
+      // Shiki keys themes by their `name` property; align it with `id` so lookups hit.
+      await this.core.loadTheme({ ...parsed, name: id });
       this.loadedThemes.add(id);
       return id;
     } catch {
@@ -288,4 +288,76 @@ export class Highlighter {
       return null;
     }
   }
+}
+
+export function customThemeId(name: string): string {
+  return name.toLowerCase().replace(/[^a-z0-9-]/g, "-") || "custom-theme";
+}
+
+function isThemeObject(value: unknown): value is Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const obj = value as Record<string, unknown>;
+  return (
+    Array.isArray(obj.tokenColors) ||
+    Array.isArray(obj.settings) ||
+    (!!obj.colors && typeof obj.colors === "object" && !Array.isArray(obj.colors))
+  );
+}
+
+/** Parse JSON or JSONC (BOM, // and /* comments, trailing commas) as used by VS Code themes. */
+export function parseJsonc(text: string): unknown {
+  const src = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+
+  let noComments = "";
+  let inString = false;
+  for (let i = 0; i < src.length; i++) {
+    const ch = src[i];
+    if (inString) {
+      noComments += ch;
+      if (ch === "\\" && i + 1 < src.length) noComments += src[++i];
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      noComments += ch;
+    } else if (ch === "/" && src[i + 1] === "/") {
+      i += 2;
+      while (i < src.length && src[i] !== "\n" && src[i] !== "\r") i++;
+      if (i < src.length) noComments += src[i];
+    } else if (ch === "/" && src[i + 1] === "*") {
+      const end = src.indexOf("*/", i + 2);
+      if (end === -1) throw new SyntaxError("Unterminated block comment");
+      i = end + 1;
+    } else {
+      noComments += ch;
+    }
+  }
+
+  let cleaned = "";
+  let prev = "";
+  inString = false;
+  for (let i = 0; i < noComments.length; i++) {
+    const ch = noComments[i];
+    if (inString) {
+      cleaned += ch;
+      if (ch === "\\" && i + 1 < noComments.length) cleaned += noComments[++i];
+      else if (ch === '"') { inString = false; prev = '"'; }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      cleaned += ch;
+      continue;
+    }
+    if (ch === "," && prev !== "" && prev !== "[" && prev !== "{" && prev !== ",") {
+      let j = i + 1;
+      while (j < noComments.length && /\s/.test(noComments[j])) j++;
+      if (noComments[j] === "}" || noComments[j] === "]") continue;
+    }
+    cleaned += ch;
+    if (!/\s/.test(ch)) prev = ch;
+  }
+
+  return JSON.parse(cleaned) as unknown;
 }

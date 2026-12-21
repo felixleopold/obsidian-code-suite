@@ -572,7 +572,7 @@ export default class CodePlugin extends Plugin {
 
     // Load any custom themes from settings
     for (const ct of this.settings.customThemes) {
-      this.highlighter.loadCustomTheme(ct);
+      await this.highlighter.loadCustomTheme(ct);
     }
 
     this.addSettingTab(new CodeSettingTab(this.app, this));
@@ -1015,8 +1015,9 @@ export default class CodePlugin extends Plugin {
     if (seq !== this._refreshSeq) return; // Superseded — a newer refresh is in progress
     // Reload custom themes
     for (const ct of this.settings.customThemes) {
-      this.highlighter.loadCustomTheme(ct);
+      await this.highlighter.loadCustomTheme(ct);
     }
+    if (seq !== this._refreshSeq) return;
     // Trigger editor ViewPlugins to re-tokenize (lastTheme check in update())
     this.app.workspace.updateOptions();
     // Cached Live Preview wrappers were highlighted with the old theme — drop
@@ -2615,6 +2616,47 @@ __ocode_emit_vars
     const res = await dialog.showOpenDialog({ properties: ["openFile"], filters: [{ name, extensions }] });
     if (res.canceled || !res.filePaths.length) return null;
     return res.filePaths[0];
+  }
+
+  /** Pick and read a VS Code theme .json file via Electron dialog on desktop or a DOM input fallback. */
+  async pickThemeJsonFile(): Promise<{ fileName: string; text: string } | null> {
+    if (Platform.isDesktop) {
+      const dialog = this.getDialog();
+      if (dialog?.showOpenDialog) {
+        const res = await dialog.showOpenDialog({
+          properties: ["openFile"],
+          filters: [{ name: "VS Code theme", extensions: ["json"] }],
+        });
+        if (res.canceled || !res.filePaths.length) return null;
+        const filePath = res.filePaths[0];
+        return { fileName: getPath().basename(filePath), text: getFs().readFileSync(filePath, "utf8") };
+      }
+    }
+
+    return new Promise<{ fileName: string; text: string } | null>((resolve, reject) => {
+      // Attach to activeDocument.body so Electron/WebView/popout windows allow programmatic click().
+      const input = activeDocument.body.createEl("input", {
+        cls: "ocode-hidden-input",
+        attr: { type: "file", accept: ".json,application/json" },
+      });
+      const finish = (result: { fileName: string; text: string } | null) => {
+        input.remove();
+        resolve(result);
+      };
+      input.addEventListener("change", () => {
+        const file = input.files?.[0];
+        if (!file) { finish(null); return; }
+        void file.text().then(
+          (text) => finish({ fileName: file.name, text }),
+          (err: unknown) => {
+            input.remove();
+            reject(err instanceof Error ? err : new Error(String(err)));
+          },
+        );
+      });
+      input.addEventListener("cancel", () => finish(null));
+      input.click();
+    });
   }
 
   /**

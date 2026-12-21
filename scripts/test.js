@@ -20,6 +20,7 @@ const testBundles = [
   join(testDir, "baked-output.test.cjs"),
   join(testDir, "move-code-block.test.cjs"),
   join(testDir, "markdown-code-context.test.cjs"),
+  join(testDir, "highlighter.test.cjs"),
 ];
 let exitCode = 1;
 
@@ -40,6 +41,7 @@ try {
       "tests/baked-output.test.ts",
       "tests/move-code-block.test.ts",
       "tests/markdown-code-context.test.ts",
+      "tests/highlighter.test.ts",
     ],
     bundle: true,
     platform: "node",

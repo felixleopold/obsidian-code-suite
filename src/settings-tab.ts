@@ -1,5 +1,6 @@
 import { App, PluginSettingTab, addIcon, Setting, Notice, setIcon, Platform, requireApiVersion } from "obsidian";
 import type CodePlugin from "./main";
+import { customThemeId, parseJsonc } from "./highlighter";
 import {
   BUNDLED_THEMES,
   parsePassthroughLanguages,
@@ -258,7 +259,7 @@ export class CodeSettingTab extends PluginSettingTab {
     const options: Record<string, string> = {};
     for (const [id, name] of dark.sort((a, b) => a[1].localeCompare(b[1]))) options[id] = `${name} ☾`;
     for (const [id, name] of light.sort((a, b) => a[1].localeCompare(b[1]))) options[id] = `${name} ☀`;
-    for (const ct of this.plugin.settings.customThemes) options[themeId(ct)] = `${ct.name} (custom)`;
+    for (const ct of this.plugin.settings.customThemes) options[customThemeId(ct.name)] = `${ct.name} (custom)`;
     return options;
   }
 
@@ -284,36 +285,44 @@ export class CodeSettingTab extends PluginSettingTab {
     };
   }
 
-  private importTheme(): void {
-    const input = createEl("input");
-    input.type = "file";
-    input.accept = ".json";
-    input.addEventListener("change", () => {
-      void (async () => {
-        const file = input.files?.[0];
-        if (!file) return;
-        try {
-          const text = await file.text();
-          const json = JSON.parse(text) as { name?: string };
-          const name: string = (typeof json.name === "string" && json.name) || file.name.replace(/\.json$/, "");
-          const customTheme: CustomTheme = { name, json: text };
-          const id = this.plugin.highlighter.loadCustomTheme(customTheme);
-          if (!id) {
-            new Notice("Failed to load theme: invalid format.");
-            return;
-          }
-          this.plugin.settings.customThemes.push(customTheme);
-          this.plugin.settings.theme = id;
-          await this.plugin.saveSettings();
-          this.plugin.applyThemeColors();
-          new Notice(`Theme "${name}" imported and activated.`);
-          this.rerender();
-        } catch {
-          new Notice("Failed to parse theme file. Make sure it's a valid VS Code theme JSON.");
-        }
-      })();
-    });
-    input.click();
+  private async importTheme(): Promise<void> {
+    let picked: { fileName: string; text: string } | null;
+    try {
+      picked = await this.plugin.pickThemeJsonFile();
+    } catch {
+      new Notice("Failed to read theme file.");
+      return;
+    }
+    if (!picked) return;
+    try {
+      const json = parseJsonc(picked.text);
+      if (!json || typeof json !== "object" || Array.isArray(json)) {
+        new Notice("Failed to parse theme file. Make sure it's a valid VS Code theme JSON.");
+        return;
+      }
+      const rawName = (json as { name?: unknown }).name;
+      const name = (typeof rawName === "string" && rawName.trim()) || picked.fileName.replace(/\.json$/i, "");
+      const customTheme: CustomTheme = { name, json: picked.text };
+      const id = await this.plugin.highlighter.loadCustomTheme(customTheme);
+      if (!id) {
+        new Notice("Failed to load theme: invalid format.");
+        return;
+      }
+      this.plugin.settings.customThemes = this.plugin.settings.customThemes.filter((t) => customThemeId(t.name) !== id);
+      this.plugin.settings.customThemes.push(customTheme);
+      this.plugin.settings.theme = id;
+      if (this.plugin.settings.autoTheme) {
+        if (activeDocument.body.classList.contains("theme-dark")) this.plugin.settings.darkAutoTheme = id;
+        else this.plugin.settings.lightAutoTheme = id;
+      }
+      await this.plugin.saveSettings();
+      this.plugin.applyThemeColors();
+      await this.plugin.refreshHighlighter();
+      new Notice(`Theme "${name}" imported and activated.`);
+      this.rerender();
+    } catch {
+      new Notice("Failed to parse theme file. Make sure it's a valid VS Code theme JSON.");
+    }
   }
 
   private customThemeRow(ct: CustomTheme): Row {
@@ -325,8 +334,11 @@ export class CodeSettingTab extends PluginSettingTab {
           btn.setButtonText("Remove");
           btn.buttonEl.addClass("mod-warning");
           btn.onClick(async () => {
-            this.plugin.settings.customThemes = this.plugin.settings.customThemes.filter((t) => t.name !== ct.name);
-            if (this.plugin.settings.theme === themeId(ct)) this.plugin.settings.theme = "gruvbox-dark-hard";
+            const id = customThemeId(ct.name);
+            this.plugin.settings.customThemes = this.plugin.settings.customThemes.filter((t) => customThemeId(t.name) !== id);
+            if (this.plugin.settings.theme === id) this.plugin.settings.theme = "gruvbox-dark-hard";
+            if (this.plugin.settings.darkAutoTheme === id) this.plugin.settings.darkAutoTheme = "gruvbox-dark-hard";
+            if (this.plugin.settings.lightAutoTheme === id) this.plugin.settings.lightAutoTheme = "github-light";
             await this.plugin.saveSettings();
             this.plugin.applyThemeColors();
             await this.plugin.refreshHighlighter();
@@ -375,7 +387,7 @@ export class CodeSettingTab extends PluginSettingTab {
             name: "Import VS Code theme",
             desc: "Add a VS Code or TextMate color theme from a .json file, e.g. from vscodethemes.com.",
             render: (setting) => {
-              setting.addButton((btn) => btn.setButtonText("Import JSON file").onClick(() => this.importTheme()));
+              setting.addButton((btn) => btn.setButtonText("Import JSON file").onClick(() => void this.importTheme()));
             },
           },
           ...s.customThemes.map((ct) => this.customThemeRow(ct)),
@@ -884,8 +896,4 @@ export class CodeSettingTab extends PluginSettingTab {
       },
     ];
   }
-}
-
-function themeId(theme: CustomTheme): string {
-  return theme.name.toLowerCase().replace(/[^a-z0-9-]/g, "-");
 }
