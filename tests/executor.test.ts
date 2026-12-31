@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node
 import * as os from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { createAnsiStripper } from "../src/ansi";
 import { resolvePythonInterpreter, startExecution } from "../src/executor";
 import { DEFAULT_SETTINGS } from "../src/settings";
 
@@ -80,6 +81,62 @@ test("process launch failures reach the output callback", async () => {
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("terminal escape sequences are removed from the output and the live callbacks", async () => {
+  // What PowerShell 7 writes for Write-Verbose, with the first sequence split across two chunks.
+  const code = String.raw`
+    process.stderr.write("\x1b[31mwarning\x1b[0m\n");
+    process.stdout.write("hello world\n\x1b[33");
+    setTimeout(() => { process.stdout.write(";1mVERBOSE: hello world\x1b[0m\n"); }, 200);
+  `;
+  let liveStdout = "";
+  let liveStderr = "";
+  const result = await startExecution(code, "javascript", { ...DEFAULT_SETTINGS, nodePath: process.execPath }, {
+    onStdout: (data) => { liveStdout += data; },
+    onStderr: (data) => { liveStderr += data; },
+  }).promise;
+  assert.equal(result.stdout, "hello world\nVERBOSE: hello world\n");
+  assert.equal(result.stderr, "warning\n");
+  assert.equal(liveStdout, result.stdout);
+  assert.equal(liveStderr, result.stderr);
+});
+
+test("a chunk with only escape sequences does not reach the live callbacks", async () => {
+  // The output panel ends every stderr chunk with a newline, so an empty one would add a blank line.
+  const code = String.raw`process.stdout.write("\x1b[0m"); process.stderr.write("\x1b[0m");`;
+  const chunks: string[] = [];
+  const result = await startExecution(code, "javascript", { ...DEFAULT_SETTINGS, nodePath: process.execPath }, {
+    onStdout: (data) => { chunks.push(data); },
+    onStderr: (data) => { chunks.push(data); },
+  }).promise;
+  assert.equal(result.exitCode, 0, result.stderr);
+  assert.deepEqual(chunks, []);
+});
+
+test("the escape sequence filter handles each kind of sequence at any split point", () => {
+  const cases: [string, string][] = [
+    ["\x1b[33;1mVERBOSE: hello\x1b[0m\n", "VERBOSE: hello\n"],
+    ["\x1b[38;2;255;0;0mred\x1b[39;49m \x1b[2K\x1b[?25lok", "red ok"],
+    ["\x1b[31mtput\x1b(B\x1b[m\n", "tput\n"],
+    ["\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\\n", "link\n"],
+    ["\x1b]0;title\x07text\n", "text\n"],
+    ["plain [33;1m text, tabs\tand é 你好\r\n", "plain [33;1m text, tabs\tand é 你好\r\n"],
+  ];
+  for (const [input, expected] of cases) {
+    for (let split = 0; split <= input.length; split++) {
+      const strip = createAnsiStripper();
+      assert.equal(strip(input.slice(0, split)) + strip(input.slice(split)), expected, `${JSON.stringify(input)} split at ${split}`);
+    }
+    const strip = createAnsiStripper();
+    assert.equal([...input].map(strip).join(""), expected, `${JSON.stringify(input)} one character at a time`);
+  }
+});
+
+test("an unterminated escape sequence does not hold back later output", () => {
+  const strip = createAnsiStripper();
+  assert.equal(strip("\x1b]never closed") + strip("\nnext line\n"), "never closed\nnext line\n");
+  assert.ok(createAnsiStripper()("\x1b]" + "x".repeat(10_000)).endsWith("x".repeat(10_000)));
 });
 
 test("C# runs the code file even when the working directory contains a project", {
