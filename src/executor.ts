@@ -4,6 +4,7 @@
  */
 
 import { Platform } from "obsidian";
+import { createAnsiStripper } from "./ansi";
 import { parseExtraEnv, parseDotEnvFile, parseShellSourceFiles, type CodePluginSettings } from "./settings";
 import { getChildProcess, getFs, getOs, getPath, getProcess, type NodeBuffer, type NodeChildProcessHandle, type NodeOS } from "./node-builtins";
 import { executionScriptName, wrapPythonForGraphs } from "./python-graphs";
@@ -407,8 +408,12 @@ export function startExecution(
       // A program may exit before reading its input; ignore the resulting EPIPE.
       proc.stdin?.on("error", () => {});
 
+      const stripStdout = createAnsiStripper();
+      const stripStderr = createAnsiStripper();
+
       proc.stdout?.on("data", (data: NodeBuffer) => {
-        const text = data.toString();
+        const text = stripStdout(data.toString());
+        if (!text) return;
         stdout += text;
         callbacks?.onStdout?.(text);
         if (stdout.length > 200_000) {
@@ -419,7 +424,8 @@ export function startExecution(
       });
 
       proc.stderr?.on("data", (data: NodeBuffer) => {
-        const text = data.toString();
+        const text = stripStderr(data.toString());
+        if (!text) return;
         stderr += text;
         callbacks?.onStderr?.(text);
         if (stderr.length > 100_000) {
